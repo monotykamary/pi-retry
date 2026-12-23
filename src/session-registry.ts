@@ -4,6 +4,7 @@ import type { Agent } from "@earendil-works/pi-agent-core";
 const REGISTRY_SYMBOL = Symbol.for("pi-retry.session-registry.v1");
 const BIND_PATCH_SYMBOL = Symbol.for("pi-retry.bind-extensions-patch.v1");
 const PREPARE_PATCH_SYMBOL = Symbol.for("pi-retry.prepare-retry-patch.v1");
+const REBUILD_PATCH_SYMBOL = Symbol.for("pi-retry.build-runtime-patch.v1");
 
 type SessionManagerKey = object;
 type ExtensionOwner = object;
@@ -15,6 +16,8 @@ type AgentSessionLike = {
   agent?: Agent;
   /** Native retry method wrapped through a structural SDK view. */
   _prepareRetry?: (message: unknown) => Promise<boolean>;
+  /** Runtime builder invoked by the constructor and by AgentSession.reload(). */
+  _buildRuntime?: (options: unknown) => unknown;
   /** Canonical context omission hook introduced by pi 0.87. */
   _omitRecoveryAttempt?: (message: unknown) => void;
 };
@@ -55,6 +58,8 @@ interface RetrySessionRegistry {
   bindPatchedPrototypes: WeakSet<object>;
   /** AgentSession prototypes whose _prepareRetry hook is already wrapped. */
   preparePatchedPrototypes: WeakSet<object>;
+  /** AgentSession prototypes whose _buildRuntime hook is already wrapped. */
+  rebuildPatchedPrototypes?: WeakSet<object>;
 }
 
 /**
@@ -74,6 +79,7 @@ function sharedRegistry(): RetrySessionRegistry {
     bindings: new WeakMap(),
     bindPatchedPrototypes: new WeakSet(),
     preparePatchedPrototypes: new WeakSet(),
+    rebuildPatchedPrototypes: new WeakSet(),
   };
   globalObject[REGISTRY_SYMBOL] = registry;
   return registry;
@@ -133,6 +139,37 @@ export function installRetrySdkHooks(): boolean {
       }
     }
     registry.preparePatchedPrototypes.add(prototype);
+  }
+
+  // reload() unregisters the binding/record on session_shutdown, then emits
+  // session_start without calling bindExtensions() again (issue #16).
+  // Re-record here so the post-reload session_start can re-register.
+  // Optional hook: older SDKs rely on bindExtensions alone.
+  registry.rebuildPatchedPrototypes ??= new WeakSet();
+  const buildRuntime = prototype._buildRuntime;
+  if (
+    typeof buildRuntime === "function" &&
+    (!registry.rebuildPatchedPrototypes.has(prototype) || !(buildRuntime as unknown as Record<PropertyKey, unknown>)[REBUILD_PATCH_SYMBOL])
+  ) {
+    const currentRebuild = buildRuntime as (this: AgentSessionLike, ...args: unknown[]) => unknown;
+    if (!(currentRebuild as unknown as Record<PropertyKey, unknown>)[REBUILD_PATCH_SYMBOL]) {
+      const wrappedRebuild = function (this: AgentSessionLike, ...args: unknown[]): unknown {
+        const result = currentRebuild.apply(this, args);
+        const manager = this.sessionManager;
+        const agent = this.agent;
+        if (manager && agent) {
+          registry.records.set(manager, { session: this, agent });
+        }
+        return result;
+      };
+      Object.defineProperty(wrappedRebuild, REBUILD_PATCH_SYMBOL, { value: true });
+      try {
+        prototype._buildRuntime = wrappedRebuild;
+      } catch {
+        // Non-writable prototype member: reload re-binding stays unsupported.
+      }
+    }
+    registry.rebuildPatchedPrototypes.add(prototype);
   }
 
   return true;
